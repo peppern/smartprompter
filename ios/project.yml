@@ -1,0 +1,37 @@
+# xcodegen spec — generates SmartPrompter.xcodeproj. Run: `cd ios && xcodegen generate`
+name: SmartPrompter
+options:
+  bundleIdPrefix: com.peppernm
+  deploymentTarget:
+    iOS: "27.0"
+packages:
+  SmartPrompterCore:
+    path: ../core
+targets:
+  SmartPrompter:
+    type: application
+    platform: iOS
+    sources: [SmartPrompter]
+    dependencies:
+      - package: SmartPrompterCore
+        product: SmartPrompterCore
+    info:
+      path: SmartPrompter/Info.plist
+      properties:
+        CFBundleDisplayName: SmartPrompter
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSCameraUsageDescription: "SmartPrompter records video of you while it prompts you."
+        NSMicrophoneUsageDescription: "SmartPrompter records your voice and listens so it can prompt you."
+        NSSpeechRecognitionUsageDescription: "SmartPrompter transcribes what you say on this device to follow along."
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.peppernm.smartprompter
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.9"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: GTK5V9537P
