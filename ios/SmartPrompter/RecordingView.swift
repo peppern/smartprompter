@@ -73,9 +73,10 @@ struct RecordingView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .scrollBounceBehavior(.basedOnSize)
-            Text(session.isCoached
-                ? "Just talk. The prompter follows along and cues what's next."
-                : "Tap the prompter to move to the next beat.")
+            Text((session.hearsCommands ? "Say “start recording” when you're ready, and “stop recording” to finish. " : "")
+                + (session.isCoached
+                    ? "Just talk. The prompter follows along and cues what's next."
+                    : "Tap the prompter to move to the next beat."))
                 .font(.footnote)
                 .foregroundStyle(.white.opacity(0.7))
         }

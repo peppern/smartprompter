@@ -2,7 +2,7 @@
 import { createServer } from 'node:http'
 import { timingSafeEqual } from 'node:crypto'
 import { coach, openAI, plan } from './coach.ts'
-import { edit } from './edit.ts'
+import { edit, recut } from './edit.ts'
 
 const { OPENAI_KEY, SP_TOKEN } = process.env
 if (!OPENAI_KEY || !SP_TOKEN) {
@@ -66,6 +66,13 @@ createServer(async (request, response) => {
         return send(400, { error: 'Missing brief, outline, words or duration' })
       }
       return send(200, await edit(completeEdit, body))
+    }
+    if (request.method === 'POST' && request.url === '/v1/recut') {
+      const body = await readJSON(request)
+      if (!Array.isArray(body?.words) || typeof body?.duration !== 'number' || !Array.isArray(body?.runs)) {
+        return send(400, { error: 'Missing words, duration or runs' })
+      }
+      return send(200, recut(body))
     }
     send(404, { error: 'Not found' })
   } catch (error: any) {

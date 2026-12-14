@@ -2,8 +2,56 @@ import AVFoundation
 import Testing
 @testable import SmartPrompterCore
 
-@Test @available(macOS 26, iOS 26, *)
-func exportKeepsOnlyTheRangesWithVideoAndAudio() async throws {
+@Test func exportKeepsOnlyTheRangesWithVideoAndAudio() async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let source = folder.appendingPathComponent("take.mov")
+    let edited = folder.appendingPathComponent("take-edit.mov")
+    try await writeMovie(to: source, seconds: 4)
+    let plan = EditPlan(
+        keep: [TimeSpan(start: 0, end: 1), TimeSpan(start: 2, end: 3.5)], summary: "",
+        captions: [Caption(start: 0.1, end: 0.9, text: "Here's one"), Caption(start: 2.2, end: 3.3, text: "¿Y otro? ¡Sí!")]
+    )
+
+    try await TakeEditor.export(source, plan: plan, captions: true, to: edited)
+
+    // Each cut may move up to 120 ms to the quietest spot, so the length is that of the snapped ranges.
+    let original = AVURLAsset(url: source)
+    let envelope = try await TakeEditor.measure(try #require(try await original.loadTracks(withMediaType: .audio).first), of: original)
+    let expected = Polish.joins(Polish.snap(plan.keep, power: envelope.power, duration: 4)).last!
+    #expect(abs(expected - 2.5) <= 0.24)
+    let asset = AVURLAsset(url: edited)
+    let duration = try await asset.load(.duration).seconds
+    #expect(abs(duration - expected) < 0.05, "duration \(duration), expected \(expected)")
+    let video = try #require(try await asset.loadTracks(withMediaType: .video).first)
+    let audio = try #require(try await asset.loadTracks(withMediaType: .audio).first)
+    let pictures = try await video.load(.timeRange).duration.seconds
+    let sound = try await audio.load(.timeRange).duration.seconds
+    #expect(abs(pictures - sound) < 0.05, "video \(pictures) audio \(sound)")
+    #expect(abs(pictures - expected) < 0.05, "video \(pictures)")
+    #expect(FileManager.default.fileExists(atPath: source.path))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted() == ["take-edit.mov", "take.mov"])
+}
+
+@Test func exportTurnsRotatedVideoUpright() async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let source = folder.appendingPathComponent("take.mov")
+    let edited = folder.appendingPathComponent("take-edit.mov")
+    // Landscape pixels flagged to show as portrait, as the front camera records.
+    try await writeMovie(to: source, seconds: 2, width: 284, height: 160, transform: CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 160, ty: 0))
+
+    try await TakeEditor.export(source, plan: EditPlan(keep: [TimeSpan(start: 0.5, end: 1.5)], summary: ""), captions: false, to: edited)
+
+    let video = try #require(try await AVURLAsset(url: edited).loadTracks(withMediaType: .video).first)
+    let (size, transform) = try await video.load(.naturalSize, .preferredTransform)
+    #expect(size == CGSize(width: 160, height: 284))
+    #expect(transform == .identity)
+}
+
+@Test(.timeLimit(.minutes(1))) func cancellingAnExportLeavesNoFile() async throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
@@ -11,21 +59,26 @@ func exportKeepsOnlyTheRangesWithVideoAndAudio() async throws {
     let edited = folder.appendingPathComponent("take-edit.mov")
     try await writeMovie(to: source, seconds: 4)
 
-    try await TakeEditor.export(source, keeping: [TimeSpan(start: 0, end: 1), TimeSpan(start: 2, end: 3.5)], to: edited)
-
-    let asset = AVURLAsset(url: edited)
-    let duration = try await asset.load(.duration).seconds
-    #expect(abs(duration - 2.5) < 0.1, "duration \(duration)")
-    #expect(try await asset.loadTracks(withMediaType: .video).count == 1)
-    #expect(try await asset.loadTracks(withMediaType: .audio).count == 1)
-    #expect(FileManager.default.fileExists(atPath: source.path))
+    // Cancel at several points, from before reading starts to the middle of writing.
+    for delay in [0, 0.05, 0.1, 0.2, 0.3] {
+        let export = Task { try await TakeEditor.export(source, plan: EditPlan(keep: [TimeSpan(start: 0, end: 4)], summary: ""), captions: true, to: edited) }
+        try await Task.sleep(for: .seconds(delay))
+        export.cancel()
+        do {
+            try await export.value
+            try FileManager.default.removeItem(at: edited)  // it finished before the cancel landed
+        } catch {
+            #expect(error is CancellationError, "after \(delay) s: \(error)")
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["take.mov"], "after \(delay) s")
+    }
 }
 
 /// A small real movie: grey frames at 30 fps and a tone, with the audio starting a little after the video as it does on the phone.
-@available(macOS 26, iOS 26, *)
-private func writeMovie(to url: URL, seconds: Int) async throws {
+private func writeMovie(to url: URL, seconds: Int, width: Int = 160, height: Int = 284, transform: CGAffineTransform = .identity) async throws {
     let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-    let video = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 160, AVVideoHeightKey: 284])
+    let video = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height])
+    video.transform = transform
     let audio = AVAssetWriterInput(mediaType: .audio, outputSettings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44100, AVNumberOfChannelsKey: 1])
     let videoReceiver = writer.inputReceiver(for: video)
     let audioReceiver = writer.inputReceiver(for: audio)
@@ -36,7 +89,7 @@ private func writeMovie(to url: URL, seconds: Int) async throws {
     let chunk = AVAudioFrameCount(44100 / 30)
     for frame in 0..<(seconds * 30) {
         let time = CMTime(value: CMTimeValue(frame), timescale: 30)
-        try await videoReceiver.append(CMReadySampleBuffer(unsafeBuffer: try videoFrame(at: time)))
+        try await videoReceiver.append(CMReadySampleBuffer(unsafeBuffer: try videoFrame(at: time, width: width, height: height)))
         if frame >= 2 {
             let start = CMTime(value: CMTimeValue(frame) * CMTimeValue(chunk), timescale: 44100)
             try await audioReceiver.append(CMReadySampleBuffer(unsafeBuffer: try tone(format, frames: chunk, at: start)))
@@ -50,9 +103,9 @@ private func writeMovie(to url: URL, seconds: Int) async throws {
 
 private struct FixtureError: Error {}
 
-private func videoFrame(at time: CMTime) throws -> CMSampleBuffer {
+private func videoFrame(at time: CMTime, width: Int, height: Int) throws -> CMSampleBuffer {
     var pixels: CVPixelBuffer?
-    CVPixelBufferCreate(nil, 160, 284, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pixels)
+    CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pixels)
     guard let pixels else { throw FixtureError() }
     CVPixelBufferLockBaseAddress(pixels, [])
     memset(CVPixelBufferGetBaseAddress(pixels), 0x80, CVPixelBufferGetDataSize(pixels))

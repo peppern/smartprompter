@@ -1,5 +1,6 @@
 import AVFoundation
 import Observation
+import Photos
 import SmartPrompterCore
 
 /// Drives one session from brief to review and owns everything the screens show.
@@ -22,14 +23,23 @@ final class SessionController {
     var takeURL: URL?
     /// Whether an LLM coach is steering the prompter; otherwise the speaker taps to advance.
     var isCoached = false
-    /// The automatic edit of the finished take, made in the background after review opens.
+    /// The finished video, made from the take in the background after review opens.
     var editing = Editing.idle
-    /// The edited video, when anything was cut.
+    /// The finished video, named after its title when it has one.
     var editedURL: URL?
     /// What the edit took out, or that nothing needed cutting.
     var editSummary: String?
+    /// The title and description to post the finished video with; empty if the server wrote none.
+    var editTitle = ""
+    var editDescription = ""
     var editedLength: Double = 0
     var removedLength: Double = 0
+    var savedToPhotos = false
+    /// Every word of the take, and whether each is in the finished video. The speaker changes `kept` in review.
+    var words: [TranscriptWord] = []
+    var kept: [Bool] = []
+    /// Counts renders, so the player reloads a finished video that changed in place.
+    var editVersion = 0
 
     let capture = CaptureEngine()
     private var transcriber: LiveTranscriber?
@@ -37,9 +47,16 @@ final class SessionController {
     private var ticker: Task<Void, Never>?
     private var coaching: Task<Void, Never>?
     private var editTask: Task<Void, Never>?
+    private var take: Take?
+    private var editPlan: EditPlan?
+    private var command: Task<Void, Never>?
 
     var transcript: String { segments.map(\.text).joined(separator: " ") }
     var wordsPerMinute: Int? { Delivery.wordsPerMinute(segments, now: elapsed) }
+    /// Whether spoken commands are being listened for.
+    var hearsCommands: Bool { Settings.voiceControl && transcriber != nil }
+    /// Whether the speaker has changed what's kept since the finished video was made.
+    var hasChanges: Bool { editPlan.map { Cuts.runs(kept) != $0.runs } ?? false }
 
     /// Turns the brief into an outline and opens the camera.
     func plan() async {
@@ -70,7 +87,53 @@ final class SessionController {
         #if targetEnvironment(simulator)
         if ProcessInfo.processInfo.environment["DEMO_COACH"] != nil { showDemoCoach() }
         #endif
+        if Settings.voiceControl { try? await listen() }
         phase = .ready
+    }
+
+    /// Starts transcribing the microphone into `segments` and `liveText`.
+    private func listen() async throws {
+        let transcriber = LiveTranscriber()
+        transcriber.onUpdate = { [weak self] segment, live in
+            Task { @MainActor in
+                if let segment { self?.segments.append(segment) }
+                self?.liveText = live
+                self?.hearCommand()
+            }
+        }
+        try await transcriber.start()
+        capture.setAudioHandler { transcriber.append($0) }
+        self.transcriber = transcriber
+    }
+
+    /// Stops transcribing and forgets what was heard.
+    private func stopListening() async {
+        command?.cancel()
+        capture.setAudioHandler(nil)
+        await transcriber?.finish()
+        transcriber = nil
+        await Task.yield()
+        segments = []
+        liveText = ""
+    }
+
+    /// Acts on a spoken command once the speaker has paused after it; "stop recording your screen" carries on and is ignored.
+    private func hearCommand() {
+        command?.cancel()
+        guard Settings.voiceControl, let heard = VoiceCommand(heard: transcript + " " + liveText) else { return }
+        command = Task {
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled else { return }
+            // Run apart from this task, which the next thing heard cancels.
+            Task {
+                switch (heard, phase) {
+                case (.start, .ready): await startRecording()
+                case (.stop, .recording): await stopRecording()
+                case (.redo, .recording): note = "Take it again"
+                default: break
+                }
+            }
+        }
     }
 
     #if targetEnvironment(simulator)
@@ -92,8 +155,8 @@ final class SessionController {
 
     func startRecording() async {
         phase = .starting
-        segments = []
-        liveText = ""
+        // The take gets its own transcriber, so its clock starts with the take.
+        await stopListening()
         elapsed = 0
         beatMarks = [BeatMark(beat: 0, time: 0)]
         showBeat(0)
@@ -101,17 +164,8 @@ final class SessionController {
         if ProcessInfo.processInfo.environment["DEMO_COACH"] != nil { showDemoCoach() }
         #endif
 
-        let transcriber = LiveTranscriber()
-        transcriber.onUpdate = { [weak self] segment, live in
-            Task { @MainActor in
-                if let segment { self?.segments.append(segment) }
-                self?.liveText = live
-            }
-        }
         do {
-            try await transcriber.start()
-            capture.setAudioHandler { transcriber.append($0) }
-            self.transcriber = transcriber
+            try await listen()
         } catch {
             message = "Recording without live transcription. \(error.localizedDescription)"
         }
@@ -142,6 +196,7 @@ final class SessionController {
         phase = .finishing
         ticker?.cancel()
         coaching?.cancel()
+        command?.cancel()
         capture.setAudioHandler(nil)
         await transcriber?.finish()
         // Let the last finalized words land before saving.
@@ -163,10 +218,11 @@ final class SessionController {
         if let takeURL {
             let take = Take(brief: brief, outline: outline, segments: segments, beatMarks: beatMarks, duration: elapsed)
             Self.save(take, for: takeURL)
-            let words = segments.flatMap(\.words)
+            self.take = take
+            words = segments.flatMap(\.words)
             if let coach = Settings.coach, !words.isEmpty {
                 editing = .working
-                editTask = Task { await edit(take, at: takeURL, words: words, coach: coach) }
+                editTask = Task { await edit(take, at: takeURL, coach: coach) }
             }
         } else {
             message = "The video couldn't be saved."
@@ -186,32 +242,70 @@ final class SessionController {
     }
     #endif
 
-    /// Asks the server for a cut list and, if it cuts anything, exports the edited video next to the original.
-    /// Failure leaves the original as the take; nothing here interrupts review.
-    private func edit(_ take: Take, at url: URL, words: [TranscriptWord], coach: Coach) async {
+    /// Asks the server for an edit plan and renders the finished video from it next to the original, which is left as it was.
+    /// With `runs`, the speaker's own choice of words replaces the server's.
+    /// Failure leaves the take as it was; nothing here interrupts review.
+    private func edit(_ take: Take, at url: URL, coach: Coach, runs: [[Int]]? = nil) async {
         do {
             let duration = try await AVURLAsset(url: url).load(.duration).seconds
-            let plan = try await coach.edit(brief: take.brief, outline: take.outline, words: words, duration: duration)
+            let plan = if let runs, let editPlan {
+                try await coach.recut(editPlan, runs: runs, words: words, duration: duration)
+            } else {
+                try await coach.edit(brief: take.brief, outline: take.outline, words: words, duration: duration)
+            }
             try Task.checkCancellation()
             var edited = take
             edited.edit = plan
             Self.save(edited, for: url)
-            let removed = duration - plan.keptDuration
-            if removed >= 0.5 {
-                let name = url.deletingPathExtension().lastPathComponent + "-edit.mov"
-                let editedURL = url.deletingLastPathComponent().appendingPathComponent(name)
-                try await TakeEditor.export(url, keeping: plan.keep, to: editedURL)
-                try Task.checkCancellation()
-                self.editedURL = editedURL
-                editedLength = plan.keptDuration
-                removedLength = removed
-                editSummary = plan.summary
-            } else {
-                editSummary = "Nothing needed cutting."
-            }
+            let name = url.deletingPathExtension().lastPathComponent + "-edit.mov"
+            let finished = url.deletingLastPathComponent().appendingPathComponent(name)
+            try await TakeEditor.export(url, plan: plan, captions: Settings.captions, to: finished)
+            try Task.checkCancellation()
+            editedLength = try await AVURLAsset(url: finished).load(.duration).seconds
+            removedLength = max(0, duration - editedLength)
+            editSummary = runs != nil ? "Updated with your changes." : removedLength >= 0.5 ? plan.summary : "Nothing needed cutting."
+            editTitle = plan.title
+            editDescription = plan.description
+            editedURL = Self.link(to: finished, named: plan.title)
+            editPlan = plan
+            kept = Cuts.kept(count: words.count, runs: plan.runs)
+            editVersion += 1
+            savedToPhotos = false
             editing = .done
         } catch {
-            if !Task.isCancelled { editing = .failed }
+            guard !Task.isCancelled else { return }
+            if runs != nil { message = "Couldn't update the video. \(error.localizedDescription)" }
+            editing = runs != nil ? .done : .failed
+        }
+    }
+
+    /// Cuts a passage of the transcript, or puts it back. Nothing renders until `applyChanges`.
+    func toggle(_ passage: Passage) {
+        for index in passage.words { kept[index] = !passage.kept }
+    }
+
+    /// Renders the finished video again from the speaker's choice of passages.
+    func applyChanges() {
+        guard let take, let takeURL, let coach = Settings.coach, editing == .done else { return }
+        message = nil
+        editing = .working
+        editTask = Task { await edit(take, at: takeURL, coach: coach, runs: Cuts.runs(kept)) }
+    }
+
+    /// Adds the finished video to Photos, asking for add-only access the first time.
+    func saveToPhotos() async {
+        guard let editedURL else { return }
+        guard await PHPhotoLibrary.requestAuthorization(for: .addOnly) == .authorized else {
+            message = "SmartPrompter needs permission to add to Photos. Turn it on in the Settings app."
+            return
+        }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                _ = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: editedURL)
+            }
+            savedToPhotos = true
+        } catch {
+            message = "Couldn't save to Photos. \(error.localizedDescription)"
         }
     }
 
@@ -222,12 +316,24 @@ final class SessionController {
     }
 
     func reset() {
+        Task { [transcriber] in await transcriber?.finish() }
+        transcriber = nil
+        command?.cancel()
+        capture.setAudioHandler(nil)
+        liveText = ""
         capture.stop()
         editTask?.cancel()
         editTask = nil
+        editPlan = nil
+        take = nil
+        words = []
+        kept = []
         editing = .idle
         editedURL = nil
         editSummary = nil
+        editTitle = ""
+        editDescription = ""
+        savedToPhotos = false
         takeURL = nil
         message = nil
         phase = .setup
@@ -279,6 +385,23 @@ final class SessionController {
     /// Writes the take's sidecar JSON next to its video.
     private static func save(_ take: Take, for url: URL) {
         try? JSONEncoder().encode(take).write(to: url.deletingPathExtension().appendingPathExtension("json"))
+    }
+
+    /// A hard link to `url` called `title`, so what is shared or saved has a readable name; `url` itself if there's no title.
+    private static func link(to url: URL, named title: String) -> URL {
+        let name = title.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return url }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(url.deletingPathExtension().lastPathComponent)
+        let link = folder.appendingPathComponent(name + ".mov")
+        do {
+            try? FileManager.default.removeItem(at: folder)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try FileManager.default.linkItem(at: url, to: link)
+            return link
+        } catch {
+            return url
+        }
     }
 
     private static var takesFolder: URL {

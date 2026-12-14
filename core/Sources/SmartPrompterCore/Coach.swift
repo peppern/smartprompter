@@ -62,6 +62,27 @@ public struct Coach: Sendable {
         return try await post("v1/edit", Body(brief: brief, outline: outline, words: words, duration: duration), timeout: 120)
     }
 
+    /// New cut points and captions for the speaker's own choice of kept words. `plan` supplies everything else.
+    public func recut(_ plan: EditPlan, runs: [[Int]], words: [TranscriptWord], duration: Double) async throws -> EditPlan {
+        struct Body: Encodable {
+            var words: [TranscriptWord]
+            var duration: Double
+            var runs: [[Int]]
+            var fixes: [CaptionFix]
+        }
+        struct Reply: Decodable {
+            var keep: [TimeSpan]
+            var captions: [Caption]
+            var runs: [[Int]]
+        }
+        let reply: Reply = try await post("v1/recut", Body(words: words, duration: duration, runs: runs, fixes: plan.fixes), timeout: 20)
+        var changed = plan
+        changed.keep = reply.keep
+        changed.captions = reply.captions
+        changed.runs = reply.runs
+        return changed
+    }
+
     private func post<Body: Encodable, Reply: Decodable>(_ path: String, _ body: Body, timeout: TimeInterval) async throws -> Reply {
         let (data, response) = try await URLSession.shared.data(for: request(path, body, timeout: timeout))
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0

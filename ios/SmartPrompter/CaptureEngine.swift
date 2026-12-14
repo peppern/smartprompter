@@ -73,7 +73,10 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
         session.beginConfiguration()
         defer { session.commitConfiguration() }
-        session.sessionPreset = .high
+        guard session.canSetSessionPreset(.hd1920x1080) else { throw CaptureError(errorDescription: "This camera can't record 1080p.") }
+        session.sessionPreset = .hd1920x1080
+        // Standard colour, not wide: the finished video is made in Rec. 709.
+        session.automaticallyConfiguresCaptureDeviceForWideColor = false
         for input in [try AVCaptureDeviceInput(device: camera), try AVCaptureDeviceInput(device: microphone)] {
             guard session.canAddInput(input) else { throw CaptureError(errorDescription: "Can't use \(input.device.localizedName).") }
             session.addInput(input)
@@ -84,28 +87,41 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             guard session.canAddOutput(output) else { throw CaptureError(errorDescription: "Can't set up recording.") }
             session.addOutput(output)
         }
-        // Deliver portrait frames so the file needs no rotation metadata.
-        if let connection = videoOutput.connection(with: .video), connection.isVideoRotationAngleSupported(90) {
-            connection.videoRotationAngle = 90
+        // Deliver upright portrait frames, 1080×1920, so the file needs no rotation metadata. The preview stays mirrored,
+        // as a selfie view should, but the recording is not, so it shows the speaker as others see them and text reads right.
+        if let connection = videoOutput.connection(with: .video) {
+            if connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = false
+            }
         }
+        // A steady 30 fps; set last, as the preset and adding the input reset it. Applied together at commit.
+        try camera.lockForConfiguration()
+        camera.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+        camera.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+        camera.unlockForConfiguration()
     }
+
+    /// AAC at 48 kHz, mono: one voice, and the rate the finished video is made at.
+    static let audioSettings: [String: Any] = [
+        AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 128_000,
+    ]
 
     func startRecording(to url: URL) throws {
         try queue.sync {
             let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
             #if targetEnvironment(simulator)
             let video = AVAssetWriterInput(mediaType: .video, outputSettings: SimulatedSource.videoSettings)
-            let audio = AVAssetWriterInput(mediaType: .audio, outputSettings: SimulatedSource.audioSettings)
             #else
-            let video = AVAssetWriterInput(
-                mediaType: .video,
-                outputSettings: videoOutput.recommendedVideoSettingsForAssetWriter(writingTo: .mov)
-            )
-            let audio = AVAssetWriterInput(
-                mediaType: .audio,
-                outputSettings: audioOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov)
-            )
+            // HEVC at the bitrate and colour the Camera app records with, at the portrait size the frames arrive in.
+            var settings = videoOutput.recommendedVideoSettings(forVideoCodecType: .hevc, assetWriterOutputFileType: .mov) ?? [:]
+            settings[AVVideoCodecKey] = AVVideoCodecType.hevc
+            settings[AVVideoWidthKey] = 1080
+            settings[AVVideoHeightKey] = 1920
+            let video = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
             #endif
+            let audio = AVAssetWriterInput(mediaType: .audio, outputSettings: Self.audioSettings)
             guard writer.canAdd(video), writer.canAdd(audio) else {
                 throw CaptureError(errorDescription: "Can't write the video file.")
             }
@@ -114,6 +130,9 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             try writer.start()
             self.writer = writer
             sessionStart = nil
+            #if targetEnvironment(simulator)
+            simulated?.restartSpeech()  // so the file's time zero is the clip's, and demo word times line up
+            #endif
         }
     }
 

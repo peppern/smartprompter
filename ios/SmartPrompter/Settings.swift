@@ -7,6 +7,8 @@ import SmartPrompterCore
 enum Settings {
     static let serverKey = "serverURL"
     static let visualKey = "visualFeedback"
+    static let captionsKey = "captions"
+    static let voiceKey = "voiceControl"
 
     static var serverURL: String {
         let saved = UserDefaults.standard.string(forKey: serverKey) ?? ""
@@ -34,6 +36,16 @@ enum Settings {
     /// Whether the coach is sent a camera frame. On unless turned off.
     static var visualFeedback: Bool {
         UserDefaults.standard.object(forKey: visualKey) as? Bool ?? true
+    }
+
+    /// Whether the finished video has captions burned in. On unless turned off.
+    static var captions: Bool {
+        UserDefaults.standard.object(forKey: captionsKey) as? Bool ?? true
+    }
+
+    /// Whether "start recording", "stop recording" and "redo that" are listened for. On unless turned off.
+    static var voiceControl: Bool {
+        UserDefaults.standard.object(forKey: voiceKey) as? Bool ?? true
     }
 
     /// The coach for the current settings, or nil when no server or token is set.

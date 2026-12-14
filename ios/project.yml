@@ -23,6 +23,7 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSCameraUsageDescription: "SmartPrompter records video of you while it prompts you."
         NSMicrophoneUsageDescription: "SmartPrompter records your voice and listens so it can prompt you."
+        NSPhotoLibraryAddUsageDescription: "SmartPrompter saves your finished videos to Photos."
         NSSpeechRecognitionUsageDescription: "SmartPrompter transcribes what you say on this device to follow along."
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]

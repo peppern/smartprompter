@@ -52,6 +52,7 @@ export async function coach(complete: Complete, request: CoachRequest): Promise<
 Return only JSON: {"beat": <index of the beat the speaker is on now>, "done": [<indices of points in that beat already covered>], "cue": "<at most 10 words: what to say next>", "note": "<at most 6 words of feedback, or null>"}
 Move to the next beat only when the current one is covered or the speaker has clearly moved on. A point counts as covered when they got its idea across in any words.
 The cue is a reminder of the next thing to cover, phrased like the outline points and not as a sentence to read aloud, and never a repeat of what was just said. Keep the cue that is on screen, word for word, until what it asks for has been said; a cue that keeps changing is hard to read.
+If the speaker says "redo that", they are taking the last line again and it will be edited out: keep the cue and give no note about repeating.
 If the speaker has gone quiet they are probably stuck: make the cue the opening words of a sentence they can say next, so they can start talking again.
 The note is coaching on what you just heard. Give one only when it matters, and say what to do: an important point skipped ("Go back: pricing"), drifting off the brief, repeating themselves, rambling, filler words, speaking too fast or slow (130-170 words per minute is comfortable), running long, eye contact, framing, lighting. Otherwise null. When everything is covered, cue them to wrap up.`
   const update = parseJSON(await complete(system, coachPrompt(request), request.frame)) as CoachUpdate

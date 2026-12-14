@@ -88,14 +88,54 @@ public struct TimeSpan: Codable, Equatable, Sendable {
     }
 }
 
+/// A line of on-screen text, in seconds of the original video; it lies inside one kept stretch.
+public struct Caption: Codable, Equatable, Sendable {
+    public var start: Double
+    public var end: Double
+    public var text: String
+
+    public init(start: Double, end: Double, text: String) {
+        self.start = start
+        self.end = end
+        self.text = text
+    }
+}
+
+/// A caption spelling correction: the text shown for one word of the transcript.
+public struct CaptionFix: Codable, Equatable, Sendable {
+    public var index: Int
+    public var text: String
+}
+
 /// The server's cut list for a take: the stretches to keep, and what was taken out.
 public struct EditPlan: Codable, Equatable, Sendable {
     public var keep: [TimeSpan]
     public var summary: String
+    public var title: String
+    public var description: String
+    public var captions: [Caption]
+    /// The kept words, as inclusive ranges of indices into the take's words.
+    public var runs: [[Int]] = []
+    public var fixes: [CaptionFix] = []
 
-    public init(keep: [TimeSpan], summary: String) {
+    public init(keep: [TimeSpan], summary: String, title: String = "", description: String = "", captions: [Caption] = []) {
         self.keep = keep
         self.summary = summary
+        self.title = title
+        self.description = description
+        self.captions = captions
+    }
+
+    /// Plans saved before titles and captions existed decode with them empty.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        keep = try values.decode([TimeSpan].self, forKey: .keep)
+        summary = try values.decode(String.self, forKey: .summary)
+        title = try values.decodeIfPresent(String.self, forKey: .title) ?? ""
+        description = try values.decodeIfPresent(String.self, forKey: .description) ?? ""
+        captions = try values.decodeIfPresent([Caption].self, forKey: .captions) ?? []
+        runs = try values.decodeIfPresent([[Int]].self, forKey: .runs) ?? []
+        fixes = try values.decodeIfPresent([CaptionFix].self, forKey: .fixes) ?? []
     }
 
     /// Length of the edited video.

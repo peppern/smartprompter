@@ -69,3 +69,24 @@ import Testing
     #expect(plan == EditPlan(keep: [TimeSpan(start: 0, end: 4.2), TimeSpan(start: 6.5, end: 12)], summary: "Cut a false start."))
     #expect(abs(plan.keptDuration - 9.7) < 0.001)
 }
+
+@Test func passagesSplitAtCutsAndSentenceEndsAndRoundTripToRuns() {
+    let words = ["Um,", "hello", "there.", "This", "is", "it."].enumerated().map { TranscriptWord(text: $1, start: Double($0), end: Double($0) + 0.5) }
+    var kept = Cuts.kept(count: words.count, runs: [[1, 5], [9, 12]])
+    #expect(kept == [false, true, true, true, true, true])
+    #expect(Cuts.passages(words, kept: kept) == [
+        Passage(words: 0..<1, kept: false), Passage(words: 1..<3, kept: true), Passage(words: 3..<6, kept: true),
+    ])
+    kept[3] = false
+    #expect(Cuts.runs(kept) == [[1, 2], [4, 5]])
+    #expect(Cuts.kept(count: 0, runs: [[0, 3]]).isEmpty)
+}
+
+@Test func voiceCommandsMustBeTheWholeLastSentence() {
+    #expect(VoiceCommand(heard: "Start recording.") == .start)
+    #expect(VoiceCommand(heard: "That's the whole idea. Stop recording") == .stop)
+    #expect(VoiceCommand(heard: "It listens as you, um. Redo that!") == .redo)
+    #expect(VoiceCommand(heard: "You can tap to stop recording.") == nil)
+    #expect(VoiceCommand(heard: "Stop recording. And then") == nil)
+    #expect(VoiceCommand(heard: "") == nil)
+}

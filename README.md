@@ -6,7 +6,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the experience, architecture and techno
 
 ## Layout
 
-- `server/` — Node server that holds the provider keys and the coach's prompts. The app calls it to plan the outline, for live coaching, and for the cut list that edits a finished take.
+- `server/` — Node server that holds the provider keys and the coach's prompts. The app calls it to plan the outline, for live coaching, and for the edit plan (cuts, captions, title, description) that turns a take into a finished video. In review you can tap passages of the transcript to cut or restore them, and you can run a take hands-free by saying "start recording", "stop recording" and "redo that".
 - `core/` — `SmartPrompterCore` Swift package: models, the server client, delivery metrics. Runs on macOS for tests.
 - `ios/` — the app: capture, on-device transcription, session logic, SwiftUI screens.
 
