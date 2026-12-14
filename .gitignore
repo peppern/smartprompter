@@ -3,3 +3,5 @@ DerivedData/
 xcuserdata/
 *.xcodeproj
 .DS_Store
+.env
+ios/SmartPrompter/Info.plist

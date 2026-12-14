@@ -18,7 +18,8 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private var writer: AVAssetWriter?
     private var videoReceiver: AVAssetWriterInput.SampleBufferReceiver?
     private var audioReceiver: AVAssetWriterInput.SampleBufferReceiver?
-    private var writerStarted = false
+    /// Capture timestamp of the file's first frame, once writing has begun: time zero of the video.
+    private var sessionStart: CMTime?
     #if targetEnvironment(simulator)
     private var simulated: SimulatedSource?
     #endif
@@ -112,14 +113,14 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             audioReceiver = writer.inputReceiver(for: audio)
             try writer.start()
             self.writer = writer
-            writerStarted = false
+            sessionStart = nil
         }
     }
 
-    /// Finishes the file and returns its URL, or nil if nothing was written.
-    func stopRecording() async -> URL? {
-        let (writer, started) = queue.sync {
-            let current = (self.writer, writerStarted)
+    /// Finishes the file and returns its URL and the capture timestamp its time zero corresponds to, or nil if nothing was written.
+    func stopRecording() async -> (url: URL, start: CMTime)? {
+        let (writer, start) = queue.sync {
+            let current = (self.writer, sessionStart)
             videoReceiver?.finish()
             audioReceiver?.finish()
             self.writer = nil
@@ -127,9 +128,9 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             audioReceiver = nil
             return current
         }
-        guard let writer, started else { return nil }
+        guard let writer, let start else { return nil }
         await writer.finishWriting()
-        return writer.status == .completed ? writer.outputURL : nil
+        return writer.status == .completed ? (writer.outputURL, start) : nil
     }
 
     /// The most recent camera frame as a small JPEG, for the coach to look at.
@@ -153,11 +154,12 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         }
 
         guard let writer else { return }
-        if !writerStarted {
+        if sessionStart == nil {
             // Start the file on a video frame so it never opens on black.
             guard isVideo else { return }
-            writer.startSession(atSourceTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
-            writerStarted = true
+            let start = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            writer.startSession(atSourceTime: start)
+            sessionStart = start
         }
         // Drops the buffer rather than stalling capture if the writer is momentarily busy.
         _ = try? (isVideo ? videoReceiver : audioReceiver)?.appendImmediately(CMReadySampleBuffer(unsafeBuffer: sampleBuffer))

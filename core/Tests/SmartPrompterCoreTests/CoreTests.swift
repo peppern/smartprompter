@@ -7,18 +7,6 @@ import Testing
     #expect(outline.beats.map(\.title) == ["Why we built it", "How it works", "What's next"])
 }
 
-@Test func decodesJSONWrappedInProseAndFences() throws {
-    let reply = "Sure:\n```json\n{\"beat\": 1, \"done\": [0], \"cue\": \"Explain the pricing\", \"note\": null}\n```"
-    let update: CoachUpdate = try Coach.decode(reply)
-    #expect(update == CoachUpdate(beat: 1, done: [0], cue: "Explain the pricing", note: nil))
-}
-
-@Test func decodeRejectsReplyWithoutJSON() {
-    #expect(throws: (any Error).self) {
-        let _: CoachUpdate = try Coach.decode("I can't help with that.")
-    }
-}
-
 @Test func wordsPerMinuteUsesRecentSegmentsOnly() {
     let segments = [
         TranscriptSegment(text: "old words that should not count", start: 0, end: 5),
@@ -29,32 +17,55 @@ import Testing
     #expect(Delivery.wordsPerMinute(Array(segments.prefix(1)), now: 70) == nil)
 }
 
-@Test func updatePromptListsOutlineTimingAndTranscript() {
-    let prompt = Coach.updatePrompt(
-        brief: Brief(context: "Launch video", targetMinutes: 2),
-        outline: Outline(beats: [Beat(title: "Hook", points: ["The problem"])]),
-        currentBeat: 0, transcript: "So here's the thing", elapsed: 75, wordsPerMinute: 150, hasFrame: false
-    )
-    #expect(prompt.contains("Beat 0: Hook"))
-    #expect(prompt.contains("  0. The problem"))
-    #expect(prompt.contains("Elapsed 1:15 of a 2:00 target"))
-    #expect(prompt.contains("150 words per minute"))
-    #expect(prompt.hasSuffix("So here's the thing"))
+@Test func pacerAsksAfterSentencesAndOnceWhenTheSpeakerStalls() {
+    var pacer = CoachPacer()
+    let long = "So here's the thing. Yes. And then we"
+    // (heard, finished sentences, clock) in order, and whether each should trigger an ask.
+    let steps: [(String, Int, Double, Bool)] = [
+        ("", 0, 1, false),
+        ("So here's", 0, 2, false),
+        ("So here's the thing.", 1, 3, true),            // a finished sentence triggers straight away
+        ("So here's the thing. Yes.", 2, 4, false),      // the next waits two seconds after the last ask
+        ("So here's the thing. Yes.", 2, 5, true),
+        ("So here's the thing. Yes. And then", 2, 7, false),
+        (long, 2, 9, true),                              // a long unfinished sentence: every four seconds
+        (long, 2, 12, false),
+        (long, 2, 13, true),                             // four quiet seconds: one ask about the stall
+        (long, 2, 20, false),                            // then nothing until they speak again
+    ]
+    for (heard, sentences, now, expected) in steps {
+        let asked = pacer.shouldAsk(heard: heard, sentences: sentences, now: now)
+        #expect(asked == expected, "at \(now)s")
+    }
+    #expect(pacer.silence(now: 12) == nil)
+    #expect(pacer.silence(now: 13) == 4)
 }
 
-@Test func requestTargetsChatCompletionsWithImage() throws {
-    let client = LLMClient(baseURL: Provider.openRouter.baseURL, apiKey: "k", model: "m")
-    let request = try client.request(system: "s", user: "u", jpeg: Data([1, 2, 3]))
-    #expect(request.url?.absoluteString == "https://openrouter.ai/api/v1/chat/completions")
-    #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer k")
-    let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
-    let messages = body["messages"] as! [[String: Any]]
-    let content = messages[1]["content"] as! [[String: Any]]
-    #expect(content.count == 2)
-    #expect((content[1]["image_url"] as! [String: String])["url"] == "data:image/jpeg;base64,AQID")
+@Test func pacerAsksWhenNothingIsSaidAtTheStart() {
+    var pacer = CoachPacer()
+    let early = pacer.shouldAsk(heard: "", sentences: 0, now: 3.5)
+    let later = pacer.shouldAsk(heard: "", sentences: 0, now: 4)
+    #expect(!early && later)
 }
 
-@Test func parsesChatCompletionContent() throws {
-    let data = Data(#"{"choices":[{"message":{"role":"assistant","content":"hi"}}]}"#.utf8)
-    #expect(try LLMClient.content(from: data) == "hi")
+@Test func requestCarriesTokenAndBody() throws {
+    let coach = Coach(server: URL(string: "http://mac.example:8788")!, token: "t")
+    let request = try coach.request("v1/plan", ["brief": Brief(context: "Launch", targetMinutes: 3)], timeout: 5)
+    #expect(request.url?.absoluteString == "http://mac.example:8788/v1/plan")
+    #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer t")
+    let body = try JSONDecoder().decode([String: Brief].self, from: request.httpBody!)
+    #expect(body["brief"] == Brief(context: "Launch", targetMinutes: 3))
+}
+
+@Test func decodesServerCoachUpdate() throws {
+    let data = Data(#"{"beat":1,"done":[0],"cue":"Explain the pricing","note":null}"#.utf8)
+    let update = try JSONDecoder().decode(CoachUpdate.self, from: data)
+    #expect(update == CoachUpdate(beat: 1, done: [0], cue: "Explain the pricing", note: nil))
+}
+
+@Test func decodesServerEditPlan() throws {
+    let data = Data(#"{"keep":[{"start":0,"end":4.2},{"start":6.5,"end":12}],"summary":"Cut a false start."}"#.utf8)
+    let plan = try JSONDecoder().decode(EditPlan.self, from: data)
+    #expect(plan == EditPlan(keep: [TimeSpan(start: 0, end: 4.2), TimeSpan(start: 6.5, end: 12)], summary: "Cut a false start."))
+    #expect(abs(plan.keptDuration - 9.7) < 0.001)
 }

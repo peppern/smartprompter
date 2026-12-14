@@ -2,19 +2,33 @@ import Foundation
 import Security
 import SmartPrompterCore
 
-/// Coach settings. The API key lives in the Keychain, the rest in UserDefaults.
+/// Where the SmartPrompter server is and how to reach it.
+/// Defaults are baked into the build from .env; Settings can override them. The token lives in the Keychain.
 enum Settings {
-    static let providerKey = "provider"
-    static let modelKey = "model"
+    static let serverKey = "serverURL"
     static let visualKey = "visualFeedback"
 
-    static var provider: Provider {
-        Provider(rawValue: UserDefaults.standard.string(forKey: providerKey) ?? "") ?? .anthropic
+    static var serverURL: String {
+        let saved = UserDefaults.standard.string(forKey: serverKey) ?? ""
+        return saved.isEmpty ? builtIn("SP_SERVER_URL") : saved
     }
 
-    static var model: String {
-        let saved = UserDefaults.standard.string(forKey: modelKey) ?? ""
-        return saved.isEmpty ? provider.defaultModel : saved
+    static var token: String {
+        var query = keychainQuery
+        query[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else {
+            return builtIn("SP_TOKEN")
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func setToken(_ token: String) {
+        SecItemDelete(keychainQuery as CFDictionary)
+        guard !token.isEmpty, token != builtIn("SP_TOKEN") else { return }
+        var item = keychainQuery
+        item[kSecValueData as String] = Data(token.utf8)
+        SecItemAdd(item as CFDictionary, nil)
     }
 
     /// Whether the coach is sent a camera frame. On unless turned off.
@@ -22,34 +36,18 @@ enum Settings {
         UserDefaults.standard.object(forKey: visualKey) as? Bool ?? true
     }
 
-    /// The coach for the current settings, or nil when no API key has been entered.
+    /// The coach for the current settings, or nil when no server or token is set.
     static var coach: Coach? {
-        let key = apiKey(for: provider)
-        guard !key.isEmpty else { return nil }
-        return Coach(llm: LLMClient(baseURL: provider.baseURL, apiKey: key, model: model))
+        guard let url = URL(string: serverURL), url.host != nil, !token.isEmpty else { return nil }
+        return Coach(server: url, token: token)
     }
 
-    static func apiKey(for provider: Provider) -> String {
-        var query = keychainQuery(provider)
-        query[kSecReturnData as String] = true
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return "" }
-        return String(decoding: data, as: UTF8.self)
+    private static func builtIn(_ key: String) -> String {
+        Bundle.main.object(forInfoDictionaryKey: key) as? String ?? ""
     }
 
-    static func setAPIKey(_ key: String, for provider: Provider) {
-        SecItemDelete(keychainQuery(provider) as CFDictionary)
-        guard !key.isEmpty else { return }
-        var item = keychainQuery(provider)
-        item[kSecValueData as String] = Data(key.utf8)
-        SecItemAdd(item as CFDictionary, nil)
-    }
-
-    private static func keychainQuery(_ provider: Provider) -> [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "com.peppernm.smartprompter.apikey",
-            kSecAttrAccount as String: provider.rawValue,
-        ]
-    }
+    private static let keychainQuery: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "com.peppernm.smartprompter.token",
+    ]
 }

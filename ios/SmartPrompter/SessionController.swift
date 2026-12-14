@@ -1,4 +1,4 @@
-import Foundation
+import AVFoundation
 import Observation
 import SmartPrompterCore
 
@@ -6,6 +6,7 @@ import SmartPrompterCore
 @MainActor @Observable
 final class SessionController {
     enum Phase { case setup, planning, ready, starting, recording, finishing, review }
+    enum Editing { case idle, working, done, failed }
 
     var phase = Phase.setup
     var brief = Brief()
@@ -21,12 +22,21 @@ final class SessionController {
     var takeURL: URL?
     /// Whether an LLM coach is steering the prompter; otherwise the speaker taps to advance.
     var isCoached = false
+    /// The automatic edit of the finished take, made in the background after review opens.
+    var editing = Editing.idle
+    /// The edited video, when anything was cut.
+    var editedURL: URL?
+    /// What the edit took out, or that nothing needed cutting.
+    var editSummary: String?
+    var editedLength: Double = 0
+    var removedLength: Double = 0
 
     let capture = CaptureEngine()
     private var transcriber: LiveTranscriber?
     private var beatMarks: [BeatMark] = []
     private var ticker: Task<Void, Never>?
     private var coaching: Task<Void, Never>?
+    private var editTask: Task<Void, Never>?
 
     var transcript: String { segments.map(\.text).joined(separator: " ") }
     var wordsPerMinute: Int? { Delivery.wordsPerMinute(segments, now: elapsed) }
@@ -64,7 +74,7 @@ final class SessionController {
     }
 
     #if targetEnvironment(simulator)
-    /// Fills the prompter with what a coached session looks like, to check the layout without an API key.
+    /// Fills the prompter with what a coached session looks like, to check the layout without a server.
     private func showDemoCoach() {
         isCoached = true
         outline = Outline(beats: [
@@ -134,20 +144,75 @@ final class SessionController {
         coaching?.cancel()
         capture.setAudioHandler(nil)
         await transcriber?.finish()
-        transcriber = nil
         // Let the last finalized words land before saving.
         await Task.yield()
         liveText = ""
 
-        takeURL = await capture.stopRecording()
+        let recorded = await capture.stopRecording()
         capture.stop()
+        takeURL = recorded?.url
+        // The transcriber's clock starts at the first audio it was fed, which comes a moment before the video's first frame.
+        if let recorded, let heardFrom = transcriber?.startTime {
+            let offset = (heardFrom - recorded.start).seconds
+            segments = segments.map { $0.shifted(by: offset) }
+        }
+        transcriber = nil
+        #if targetEnvironment(simulator)
+        useDemoWords()
+        #endif
         if let takeURL {
             let take = Take(brief: brief, outline: outline, segments: segments, beatMarks: beatMarks, duration: elapsed)
-            try? JSONEncoder().encode(take).write(to: takeURL.deletingPathExtension().appendingPathExtension("json"))
+            Self.save(take, for: takeURL)
+            let words = segments.flatMap(\.words)
+            if let coach = Settings.coach, !words.isEmpty {
+                editing = .working
+                editTask = Task { await edit(take, at: takeURL, words: words, coach: coach) }
+            }
         } else {
             message = "The video couldn't be saved."
         }
         phase = .review
+    }
+
+    #if targetEnvironment(simulator)
+    /// Uses the words in the JSON file named by DEMO_WORDS as the take's transcript, since the simulator can't transcribe.
+    private func useDemoWords() {
+        guard let path = ProcessInfo.processInfo.environment["DEMO_WORDS"],
+              let data = FileManager.default.contents(atPath: path),
+              let words = try? JSONDecoder().decode([TranscriptWord].self, from: data),
+              let first = words.first, let last = words.last
+        else { return }
+        segments = [TranscriptSegment(text: words.map(\.text).joined(separator: " "), start: first.start, end: last.end, words: words)]
+    }
+    #endif
+
+    /// Asks the server for a cut list and, if it cuts anything, exports the edited video next to the original.
+    /// Failure leaves the original as the take; nothing here interrupts review.
+    private func edit(_ take: Take, at url: URL, words: [TranscriptWord], coach: Coach) async {
+        do {
+            let duration = try await AVURLAsset(url: url).load(.duration).seconds
+            let plan = try await coach.edit(brief: take.brief, outline: take.outline, words: words, duration: duration)
+            try Task.checkCancellation()
+            var edited = take
+            edited.edit = plan
+            Self.save(edited, for: url)
+            let removed = duration - plan.keptDuration
+            if removed >= 0.5 {
+                let name = url.deletingPathExtension().lastPathComponent + "-edit.mov"
+                let editedURL = url.deletingLastPathComponent().appendingPathComponent(name)
+                try await TakeEditor.export(url, keeping: plan.keep, to: editedURL)
+                try Task.checkCancellation()
+                self.editedURL = editedURL
+                editedLength = plan.keptDuration
+                removedLength = removed
+                editSummary = plan.summary
+            } else {
+                editSummary = "Nothing needed cutting."
+            }
+            editing = .done
+        } catch {
+            if !Task.isCancelled { editing = .failed }
+        }
     }
 
     /// Manual override: move the prompter to the next beat.
@@ -158,6 +223,11 @@ final class SessionController {
 
     func reset() {
         capture.stop()
+        editTask?.cancel()
+        editTask = nil
+        editing = .idle
+        editedURL = nil
+        editSummary = nil
         takeURL = nil
         message = nil
         phase = .setup
@@ -174,20 +244,20 @@ final class SessionController {
         }
     }
 
-    /// Asks the coach for an update every few seconds, but only when something new was said.
+    /// Keeps the coach up to date with what is being said: after each sentence, during long ones, and when the speaker stalls.
     private func coachLoop(_ coach: Coach) async {
-        var lastHeard: String?
+        var pacer = CoachPacer()
         while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(5))
+            try? await Task.sleep(for: .milliseconds(500))
             // Include the sentence still being spoken; finalized text lags by about a sentence.
             let heard = (transcript + " " + liveText).trimmingCharacters(in: .whitespaces)
-            guard !Task.isCancelled, heard != lastHeard else { continue }
-            lastHeard = heard
+            guard !Task.isCancelled, pacer.shouldAsk(heard: heard, sentences: segments.count, now: elapsed) else { continue }
             let frame = Settings.visualFeedback ? capture.snapshotJPEG() : nil
             do {
                 let update = try await coach.update(
                     brief: brief, outline: outline, currentBeat: beatIndex,
-                    transcript: heard, elapsed: elapsed, wordsPerMinute: wordsPerMinute, frame: frame
+                    transcript: heard, elapsed: elapsed, wordsPerMinute: wordsPerMinute,
+                    silence: pacer.silence(now: elapsed), cue: cue, frame: frame
                 )
                 guard !Task.isCancelled else { return }
                 apply(update)
@@ -204,6 +274,11 @@ final class SessionController {
         donePoints = Set(update.done ?? [])
         cue = update.cue
         note = update.note
+    }
+
+    /// Writes the take's sidecar JSON next to its video.
+    private static func save(_ take: Take, for url: URL) {
+        try? JSONEncoder().encode(take).write(to: url.deletingPathExtension().appendingPathExtension("json"))
     }
 
     private static var takesFolder: URL {

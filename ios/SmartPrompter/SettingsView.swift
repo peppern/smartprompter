@@ -1,30 +1,24 @@
-import SmartPrompterCore
 import SwiftUI
 
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
-    @AppStorage(Settings.providerKey) private var provider = Provider.anthropic.rawValue
-    @AppStorage(Settings.modelKey) private var model = ""
     @AppStorage(Settings.visualKey) private var visualFeedback = true
-    @State private var apiKey = ""
-
-    private var selected: Provider { Provider(rawValue: provider) ?? .anthropic }
+    @State private var server = Settings.serverURL
+    @State private var token = Settings.token
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    Picker("Provider", selection: $provider) {
-                        ForEach(Provider.allCases) { Text($0.name).tag($0.rawValue) }
-                    }
-                    SecureField("API key", text: $apiKey)
+                    TextField("http://your-mac:8788", text: $server)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    TextField("Model (\(selected.defaultModel))", text: $model)
-                        .autocorrectionDisabled()
+                    SecureField("Access token", text: $token)
                 } header: {
-                    Text("Coach")
+                    Text("Server")
                 } footer: {
-                    Text("The key is stored in this phone's Keychain and sent only to \(selected.name).")
+                    Text("The SmartPrompter server plans your outline and coaches you while you record. Without it you get a basic outline and advance by tapping.")
                 }
                 Section {
                     Toggle("Visual feedback", isOn: $visualFeedback)
@@ -35,16 +29,10 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .toolbar {
                 Button("Done") {
-                    Settings.setAPIKey(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), for: selected)
+                    UserDefaults.standard.set(server.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Settings.serverKey)
+                    Settings.setToken(token.trimmingCharacters(in: .whitespacesAndNewlines))
                     dismiss()
                 }
-            }
-            .onAppear { apiKey = Settings.apiKey(for: selected) }
-            .onChange(of: provider) { old, _ in
-                // Each provider keeps its own key and model.
-                Settings.setAPIKey(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), for: Provider(rawValue: old) ?? .anthropic)
-                apiKey = Settings.apiKey(for: selected)
-                model = ""
             }
         }
     }

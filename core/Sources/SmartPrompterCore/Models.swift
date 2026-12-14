@@ -40,8 +40,8 @@ public struct Outline: Codable, Equatable, Sendable {
     }
 }
 
-/// A finalized piece of transcript, timed against the recording.
-public struct TranscriptSegment: Codable, Equatable, Sendable {
+/// One spoken word, in seconds from the start of the video file.
+public struct TranscriptWord: Codable, Equatable, Sendable {
     public var text: String
     public var start: Double
     public var end: Double
@@ -51,6 +51,55 @@ public struct TranscriptSegment: Codable, Equatable, Sendable {
         self.start = start
         self.end = end
     }
+}
+
+/// A finalized piece of transcript, timed against the recording.
+public struct TranscriptSegment: Codable, Equatable, Sendable {
+    public var text: String
+    public var start: Double
+    public var end: Double
+    public var words: [TranscriptWord]
+
+    public init(text: String, start: Double, end: Double, words: [TranscriptWord] = []) {
+        self.text = text
+        self.start = start
+        self.end = end
+        self.words = words
+    }
+
+    /// The same segment with every time moved by `offset` seconds, none earlier than zero.
+    public func shifted(by offset: Double) -> TranscriptSegment {
+        func move(_ time: Double) -> Double { max(0, time + offset) }
+        return TranscriptSegment(
+            text: text, start: move(start), end: move(end),
+            words: words.map { TranscriptWord(text: $0.text, start: move($0.start), end: move($0.end)) }
+        )
+    }
+}
+
+/// A stretch of the video, in seconds from its start.
+public struct TimeSpan: Codable, Equatable, Sendable {
+    public var start: Double
+    public var end: Double
+
+    public init(start: Double, end: Double) {
+        self.start = start
+        self.end = end
+    }
+}
+
+/// The server's cut list for a take: the stretches to keep, and what was taken out.
+public struct EditPlan: Codable, Equatable, Sendable {
+    public var keep: [TimeSpan]
+    public var summary: String
+
+    public init(keep: [TimeSpan], summary: String) {
+        self.keep = keep
+        self.summary = summary
+    }
+
+    /// Length of the edited video.
+    public var keptDuration: Double { keep.reduce(0) { $0 + $1.end - $1.start } }
 }
 
 /// What the coach wants the prompter to show now.
@@ -81,6 +130,8 @@ public struct Take: Codable, Sendable {
     public var segments: [TranscriptSegment]
     public var beatMarks: [BeatMark]
     public var duration: Double
+    /// The automatic edit, once the server has made one.
+    public var edit: EditPlan?
 
     public init(brief: Brief, outline: Outline, segments: [TranscriptSegment], beatMarks: [BeatMark], duration: Double) {
         self.brief = brief

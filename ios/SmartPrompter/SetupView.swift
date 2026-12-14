@@ -86,7 +86,7 @@ struct SetupView: View {
     private var planButton: some View {
         VStack(spacing: 10) {
             if !hasCoach {
-                Text("No API key yet, so you'll get a basic outline and no live coaching. Add one in Settings.")
+                Text("No server set, so you'll get a basic outline and no live coaching. Add one in Settings.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

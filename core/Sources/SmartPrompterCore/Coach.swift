@@ -1,25 +1,25 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
-/// Plans the outline before recording and steers the prompter during it.
+public struct CoachError: LocalizedError {
+    public var errorDescription: String?
+}
+
+/// Client for the SmartPrompter server, which plans the outline before recording and steers the prompter during it.
 public struct Coach: Sendable {
-    public var llm: LLMClient
+    public var server: URL
+    public var token: String
 
-    public init(llm: LLMClient) {
-        self.llm = llm
+    public init(server: URL, token: String) {
+        self.server = server
+        self.token = token
     }
 
     public func plan(_ brief: Brief) async throws -> Outline {
-        let system = """
-        You are a director helping someone record a short talking-head video. Turn their brief into an \
-        outline they can speak from without a script.
-        Return only JSON: {"beats":[{"title":"2-5 words","points":["short talking point"]}]}
-        Use 3-6 beats with 1-4 points each, in the order they should be spoken, sized for a \
-        \(brief.targetMinutes)-minute video. Open with a hook and end with a clear close. Points are \
-        reminders of what to say (at most 8 words each), not sentences to read aloud.
-        """
-        let outline: Outline = try Self.decode(try await llm.complete(system: system, user: brief.context))
-        guard !outline.beats.isEmpty else { throw LLMError(errorDescription: "The model returned an empty outline.") }
-        return outline
+        struct Body: Encodable { var brief: Brief }
+        return try await post("v1/plan", Body(brief: brief), timeout: 45)
     }
 
     public func update(
@@ -29,60 +29,56 @@ public struct Coach: Sendable {
         transcript: String,
         elapsed: Double,
         wordsPerMinute: Int?,
+        silence: Double?,
+        cue: String,
         frame: Data?
     ) async throws -> CoachUpdate {
-        let system = """
-        You are a live teleprompter coach. The speaker is recording right now and can only glance at the \
-        screen, so be extremely brief.
-        Return only JSON: {"beat": <index of the beat the speaker is on now>, "done": [<indices of points \
-        in that beat already covered>], "cue": "<at most 10 words: what to say next>", "note": "<at most 6 \
-        words of delivery feedback, or null>"}
-        Move to the next beat only when the current one is covered or the speaker has clearly moved on. \
-        Give a note only when it matters: pace, rambling, running long, eye contact, framing, lighting. \
-        When everything is covered, cue them to wrap up.
-        """
-        let user = Self.updatePrompt(
-            brief: brief, outline: outline, currentBeat: currentBeat,
-            transcript: transcript, elapsed: elapsed, wordsPerMinute: wordsPerMinute, hasFrame: frame != nil
+        struct Body: Encodable {
+            var brief: Brief
+            var outline: Outline
+            var currentBeat: Int
+            var transcript: String
+            var elapsed: Double
+            var wordsPerMinute: Int?
+            var silence: Double?
+            var cue: String
+            var frame: String?
+        }
+        let body = Body(
+            brief: brief, outline: outline, currentBeat: currentBeat, transcript: transcript,
+            elapsed: elapsed, wordsPerMinute: wordsPerMinute, silence: silence, cue: cue, frame: frame?.base64EncodedString()
         )
-        return try Self.decode(try await llm.complete(system: system, user: user, jpeg: frame))
+        return try await post("v1/coach", body, timeout: 20)
     }
 
-    static func updatePrompt(
-        brief: Brief, outline: Outline, currentBeat: Int,
-        transcript: String, elapsed: Double, wordsPerMinute: Int?, hasFrame: Bool
-    ) -> String {
-        var lines = ["Brief: \(brief.context)", "", "Outline:"]
-        for (index, beat) in outline.beats.enumerated() {
-            lines.append("Beat \(index): \(beat.title)")
-            for (pointIndex, point) in beat.points.enumerated() {
-                lines.append("  \(pointIndex). \(point)")
-            }
+    /// Asks for a cut list for a finished take, given every word spoken and the video's length in seconds.
+    public func edit(brief: Brief, outline: Outline, words: [TranscriptWord], duration: Double) async throws -> EditPlan {
+        struct Body: Encodable {
+            var brief: Brief
+            var outline: Outline
+            var words: [TranscriptWord]
+            var duration: Double
         }
-        lines.append("")
-        lines.append("Elapsed \(clock(elapsed)) of a \(brief.targetMinutes):00 target. Last known beat: \(currentBeat).")
-        if let wordsPerMinute {
-            lines.append("Pace: \(wordsPerMinute) words per minute.")
-        }
-        if hasFrame {
-            lines.append("The attached image is the current camera frame.")
-        }
-        lines.append("")
-        lines.append("Transcript so far (most recent last):")
-        lines.append(transcript.isEmpty ? "(nothing said yet)" : String(transcript.suffix(2000)))
-        return lines.joined(separator: "\n")
+        return try await post("v1/edit", Body(brief: brief, outline: outline, words: words, duration: duration), timeout: 120)
     }
 
-    static func clock(_ seconds: Double) -> String {
-        let total = Int(seconds)
-        return "\(total / 60):" + String(format: "%02d", total % 60)
+    private func post<Body: Encodable, Reply: Decodable>(_ path: String, _ body: Body, timeout: TimeInterval) async throws -> Reply {
+        let (data, response) = try await URLSession.shared.data(for: request(path, body, timeout: timeout))
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            let reason = (try? JSONDecoder().decode([String: String].self, from: data))?["error"] ?? "HTTP \(status)"
+            throw CoachError(errorDescription: "The server said: \(reason)")
+        }
+        return try JSONDecoder().decode(Reply.self, from: data)
     }
 
-    /// Decodes the JSON object in a model reply, ignoring any prose or code fences around it.
-    static func decode<T: Decodable>(_ reply: String) throws -> T {
-        guard let start = reply.firstIndex(of: "{"), let end = reply.lastIndex(of: "}"), start < end else {
-            throw LLMError(errorDescription: "The model did not return JSON.")
-        }
-        return try JSONDecoder().decode(T.self, from: Data(reply[start...end].utf8))
+    func request<Body: Encodable>(_ path: String, _ body: Body, timeout: TimeInterval) throws -> URLRequest {
+        var request = URLRequest(url: server.appendingPathComponent(path))
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeout
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONEncoder().encode(body)
+        return request
     }
 }

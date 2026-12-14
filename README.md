@@ -6,21 +6,44 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the experience, architecture and techno
 
 ## Layout
 
-- `core/` — `SmartPrompterCore` Swift package: models, outline planning, coach prompts, LLM client. Runs on macOS for tests.
+- `server/` — Node server that holds the provider keys and the coach's prompts. The app calls it to plan the outline, for live coaching, and for the cut list that edits a finished take.
+- `core/` — `SmartPrompterCore` Swift package: models, the server client, delivery metrics. Runs on macOS for tests.
 - `ios/` — the app: capture, on-device transcription, session logic, SwiftUI screens.
 
 ## Build and run
 
 Needs Xcode 27 and an iPhone on iOS 27 (the camera and live transcription need a real device).
 
-```bash
-cd ios && xcodegen generate && open SmartPrompter.xcodeproj
+Create `.env` in the repo root (it is git-ignored):
+
+```
+OPENAI_KEY=...            # used only by the server
+SP_TOKEN=...              # shared secret between app and server, e.g. `openssl rand -hex 24`
+SP_SERVER_URL=http://your-mac:8788   # how the phone reaches the server
 ```
 
-Select your iPhone and run. In the app, open Settings and add an API key for Anthropic, OpenRouter, OpenAI or Gemini. Without a key the app still records and transcribes, with a basic outline you advance by tapping the prompter.
+Start the server (Node 22.18+):
 
-## Test the core
+```bash
+cd server && npm start
+```
+
+Generate the project with the server address and token baked in, then run it on your iPhone:
+
+```bash
+cd ios && set -a && . ../.env && set +a && xcodegen generate && open SmartPrompter.xcodeproj
+```
+
+Both values can be changed in the app's Settings. Without a reachable server the app still records and transcribes, with a basic outline you advance by tapping the prompter.
+
+The app allows plain HTTP only to local-network addresses and `*.ts.net` (Tailscale). Anything else needs HTTPS.
+
+## Tests
 
 ```bash
 cd core && swift test
+```
+
+```bash
+cd server && npm test
 ```
